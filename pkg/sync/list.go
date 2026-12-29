@@ -38,14 +38,17 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	// As the result of object storage's List method doesn't include the marker key,
 	// we try List the marker key separately.
-	if includeStart && start != "" && strings.HasPrefix(start, prefix) {
-		if obj, err := store.Head(ctx, start); err == nil {
-			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
-			out <- obj
+	includeMarker := func() {
+		if includeStart && start != "" && strings.HasPrefix(start, prefix) && (end == "" || start <= end) {
+			if obj, err := store.Head(ctx, start); err == nil {
+				logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
+				out <- obj
+			}
 		}
 	}
 
 	if ch, err := store.ListAll(ctx, prefix, start, followLink); err == nil {
+		includeMarker()
 		go func() {
 			defer close(out)
 			for obj := range ch {
@@ -69,6 +72,11 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, utils.ErrNotSUP) {
+		if !includeStart && start != "" {
+			// The delimiter walk is inclusive. The next string after the
+			// checkpoint key in byte order is the key followed by NUL.
+			start += "\x00"
+		}
 		return object.ListAllWithDelimiter(ctx, store, prefix, start, end, followLink)
 	}
 	if err != nil {
@@ -76,6 +84,7 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 		return nil, err
 	}
 	logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
+	includeMarker()
 	go func() {
 		defer close(out)
 		lastkey := ""
@@ -160,9 +169,9 @@ func delimiterListLimit(store object.ObjectStorage) int64 {
 	return maxResults
 }
 
-func listCommonPrefix(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, followLink bool, startAfter string, onChildPrefix func(string), sortDir string) (<-chan object.Object, error) {
+func listCommonPrefix(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, followLink bool, startAfter, start, end string, onChildPrefix func(string), sortDir string) (<-chan object.Object, error) {
 	if sortDir != "" {
-		return listCommonPrefixWithExternalSort(ctx, store, prefix, cp, followLink, startAfter, onChildPrefix, sortDir)
+		return listCommonPrefixWithExternalSort(ctx, store, prefix, cp, followLink, startAfter, start, end, onChildPrefix, sortDir)
 	}
 	var total []object.Object
 	var objs []object.Object
@@ -199,7 +208,7 @@ func listCommonPrefix(ctx context.Context, store object.ObjectStorage, prefix st
 						return
 					}
 				}
-			} else {
+			} else if inListRange(o.Key(), start, end, true) {
 				select {
 				case srckeys <- o:
 				case <-ctx.Done():

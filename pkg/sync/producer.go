@@ -485,7 +485,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	// register the prefix before listing, otherwise a checkpoint saved before its first pending key
 	// only has the discovered child prefixes, and the rest of this prefix is skipped on resume
 	checkpointMgr.RegisterChildPrefix(prefix, listDepth)
-	if config.Limit == 1 && len(config.rules) == 0 {
+	if config.Limit == 1 && len(config.rules) == 0 && inListRange(prefix, config.Start, config.End, true) {
 		if err := produceSingleObject(ctx, tasks, src, dst, prefix, config, checkpointMgr); err == nil || ctx.Err() != nil {
 			return err
 		}
@@ -496,13 +496,14 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 
 	commonPrefix := make(chan object.Object, 1000)
 	startAfter := checkpointMgr.GetLastListedKey(prefix)
+	prefixInRange := func(key string) bool {
+		return (key >= config.Start || strings.HasPrefix(config.Start, key)) && (config.End == "" || key <= config.End)
+	}
 
 	var onChildPrefix func(string)
 	if checkpointMgr != nil {
 		onChildPrefix = func(key string) {
-			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) &&
-				key >= config.Start &&
-				(config.End == "" || key <= config.End) {
+			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) && prefixInRange(key) {
 				checkpointMgr.RegisterChildPrefix(key, listDepth-1)
 			}
 		}
@@ -510,7 +511,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix, config.ExternalSortDir)
+	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, config.Start, config.End, onChildPrefix, config.ExternalSortDir)
 	if err == utils.ErrNotSUP {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 	} else if errors.Is(err, os.ErrPermission) {
@@ -537,7 +538,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 		close(t)
 		dstkeys = t
 	} else {
-		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, dstOnChildPrefix, config.ExternalSortDir)
+		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, config.Start, config.End, dstOnChildPrefix, config.ExternalSortDir)
 		if err != nil {
 			cancel()
 			for range srckeys {
@@ -572,11 +573,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 				logger.Infof("exclude prefix %s", c.Key())
 				continue
 			}
-			if c.Key() < config.Start {
-				logger.Infof("ignore prefix %s", c.Key())
-				continue
-			}
-			if config.End != "" && c.Key() > config.End {
+			if !prefixInRange(c.Key()) {
 				logger.Infof("ignore prefix %s", c.Key())
 				continue
 			}

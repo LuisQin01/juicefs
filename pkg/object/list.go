@@ -46,6 +46,9 @@ func ListAll(ctx context.Context, store ObjectStorage, prefix, marker string, fo
 	logger.Debugf("Listing objects from %s marker %q", store, marker)
 	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, notSupported) {
+		if marker != "" {
+			marker += "\x00" // Convert the exclusive marker to an inclusive lower bound.
+		}
 		return ListAllWithDelimiter(ctx, store, prefix, marker, "", followLink)
 	}
 	if err != nil {
@@ -121,11 +124,12 @@ func onPermissionError(ctx context.Context) func() {
 }
 
 func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
-	marker := start
-	if start != "" && strings.HasPrefix(start, prefix) {
-		remaining := start[len(prefix):]
-		if idx := strings.Index(remaining, "/"); idx >= 0 {
-			marker = prefix + remaining[:idx]
+	// List excludes its marker. Seek before the first directory containing
+	// start, or filter the current level in walk if start is a direct child.
+	marker := ""
+	if remaining, ok := strings.CutPrefix(start, prefix); ok {
+		if child, _, nested := strings.Cut(remaining, "/"); nested {
+			marker = prefix + child
 		}
 	}
 	entries, _, _, err := store.List(ctx, prefix, marker, "", "/", 1e9, followLink)
@@ -181,13 +185,16 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 
 		for i, e := range entries {
 			key := e.Key()
-			if end != "" && key >= end {
+			if end != "" && key > end {
 				return nil
 			}
 			if key >= start {
 				listed <- e
 			} else if !strings.HasPrefix(start, key) {
 				continue
+			}
+			if end != "" && key == end {
+				return nil
 			}
 			if !e.IsDir() || key == prefix {
 				continue
